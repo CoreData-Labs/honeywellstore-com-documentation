@@ -1,15 +1,8 @@
-#!/usr/bin/env python3  # Shebang line so the script can be run directly on Unix-like systems
-"""Download every PDF linked from the Honeywell Store sitemap page.
-
-Setup:
-    pip install playwright
-    playwright install chromium
-
-Run:
-    python download_honeywell_store_pdfs.py
+#!/usr/bin/env python3
+"""
+Download every PDF linked from the Honeywell Store sitemap page.
 """
 
-import hashlib  # Provides the SHA-256 hashing functions
 import logging  # Provides the DEBUG-level console logging
 import re  # Provides regular expressions used to sanitize filenames
 import sys  # Provides access to stdout and the process exit code
@@ -47,7 +40,6 @@ PDF_SIGNATURE = (
 PDF_SIGNATURE_SEARCH_WINDOW_BYTES = (
     1024  # How many leading bytes are searched for the signature
 )
-HASH_READ_CHUNK_SIZE_BYTES = 1024 * 1024  # Read files in 1 MiB chunks when hashing them
 DEFAULT_FILENAME_STEM = "document"  # Fallback name when a sanitized name would be empty
 
 logger = logging.getLogger(
@@ -58,9 +50,9 @@ logger = logging.getLogger(
 @dataclass  # Auto-generates the constructor and representation for the class below
 class DownloadStatistics:  # Holds the counters reported in the final summary
     total_discovered: int = 0  # Number of unique PDF links found on the page
-    successfully_downloaded: int = 0  # Number of new or updated PDFs saved to disk
-    skipped_as_duplicate: int = (
-        0  # Number of PDFs skipped because their hash was already known
+    successfully_downloaded: int = 0  # Number of new PDFs saved to disk
+    skipped_as_existing: int = (
+        0  # Number of PDFs skipped because a file with the same name already exists
     )
     failed: int = 0  # Number of PDFs that could not be downloaded or saved
 
@@ -74,69 +66,6 @@ def configure_logging() -> None:  # Sets up console logging at the DEBUG level
         format="%(asctime)s | %(levelname)-8s | %(funcName)s | %(message)s",  # Timestamp, level, function, message
         stream=sys.stdout,  # Send all log output to the console
     )  # End of the logging configuration
-
-
-# --------------------------------------------------------------------------
-# Hashing helpers
-# --------------------------------------------------------------------------
-def calculate_sha256_of_bytes(
-    file_content: bytes,
-) -> str:  # Hashes data that is already in memory
-    return hashlib.sha256(
-        file_content
-    ).hexdigest()  # Return the SHA-256 digest as a hex string
-
-
-def calculate_sha256_of_file(
-    file_path: Path,
-) -> str:  # Hashes a file on disk without loading it all at once
-    hasher = hashlib.sha256()  # Create a fresh SHA-256 hasher
-    with file_path.open("rb") as file_handle:  # Open the file in binary read mode
-        while True:  # Keep reading until the file ends
-            data_chunk = file_handle.read(
-                HASH_READ_CHUNK_SIZE_BYTES
-            )  # Read the next chunk of bytes
-            if not data_chunk:  # An empty chunk means the end of the file was reached
-                break  # Stop the loop
-            hasher.update(data_chunk)  # Feed the chunk into the hasher
-    return hasher.hexdigest()  # Return the final digest as a hex string
-
-
-def collect_existing_pdf_hashes(
-    download_directory: Path,
-) -> set[str]:  # Hashes every PDF already saved locally
-    existing_hashes: set[str] = (
-        set()
-    )  # Set that will store the hashes of existing files
-    existing_pdf_paths = sorted(  # Build a sorted list of existing PDF paths
-        path  # Each item in the list is a path
-        for path in download_directory.iterdir()  # Look at every entry in the download directory
-        if path.is_file()
-        and path.suffix.lower() == ".pdf"  # Keep only regular files ending in .pdf
-    )  # End of the sorted list
-    logger.info(
-        "Calculating SHA-256 hashes for %d existing PDF file(s)",
-        len(existing_pdf_paths),
-    )  # Log how many files will be hashed
-    for existing_pdf_path in existing_pdf_paths:  # Loop over each existing PDF
-        try:  # Guard against read errors on a single file
-            file_hash = calculate_sha256_of_file(
-                existing_pdf_path
-            )  # Compute the file's SHA-256
-        except (
-            OSError
-        ) as error:  # Handle file system errors such as permission problems
-            logger.error(
-                "Could not hash existing file %s: %s", existing_pdf_path, error
-            )  # Log the failure
-            continue  # Move on to the next file
-        logger.debug(
-            "SHA-256 %s  %s", file_hash, existing_pdf_path.name
-        )  # Log the computed hash and file name
-        existing_hashes.add(
-            file_hash
-        )  # Remember the hash so duplicates can be detected later
-    return existing_hashes  # Return every hash that was collected
 
 
 # --------------------------------------------------------------------------
@@ -310,13 +239,26 @@ def contains_valid_pdf_data(
 # --------------------------------------------------------------------------
 # Download orchestration
 # --------------------------------------------------------------------------
-def process_single_pdf(  # Downloads, validates, deduplicates, and saves one PDF
+def process_single_pdf(  # Checks the filename, then downloads, validates, and saves one PDF
     request_context: APIRequestContext,  # Request object used to download the PDF
     pdf_url: str,  # URL of the PDF to process
     download_directory: Path,  # Folder where the PDF will be saved
-    known_hashes: set[str],  # Hashes of all PDFs already saved or seen
     statistics: DownloadStatistics,  # Counters that this function updates
 ) -> None:  # This function returns nothing
+    sanitized_filename = build_sanitized_filename_from_url(
+        pdf_url
+    )  # Create a deterministic filename from the URL
+    target_path = (
+        download_directory / sanitized_filename
+    )  # Always use the exact sanitized filename without _2/_3 suffixes
+
+    if target_path.exists():  # A file with this exact name already exists
+        logger.info(
+            "Skipping %s: file %s already exists", pdf_url, target_path.name
+        )  # Log the skip
+        statistics.skipped_as_existing += 1  # Count it as skipped
+        return  # Do not download or overwrite anything
+
     logger.info("Downloading %s", pdf_url)  # Log the start of the download
     response_body = fetch_pdf_bytes(request_context, pdf_url)  # Download the bytes
     if response_body is None:  # The download failed
@@ -330,55 +272,6 @@ def process_single_pdf(  # Downloads, validates, deduplicates, and saves one PDF
         statistics.failed += 1  # Count it as a failure
         return  # Stop processing this PDF
 
-    content_hash = calculate_sha256_of_bytes(
-        response_body
-    )  # Hash the downloaded content
-    logger.debug(
-        "SHA-256 %s  %s", content_hash, pdf_url
-    )  # Log the hash together with the URL
-
-    if (
-        content_hash in known_hashes
-    ):  # The same content was already saved before or earlier in this run
-        logger.info(
-            "Skipping duplicate content (hash already known): %s", pdf_url
-        )  # Log the skip
-        statistics.skipped_as_duplicate += 1  # Count it as skipped
-        return  # Do not save the file again
-
-    sanitized_filename = build_sanitized_filename_from_url(
-        pdf_url
-    )  # Create a deterministic filename from the URL
-    target_path = (
-        download_directory / sanitized_filename
-    )  # Always use the exact sanitized filename without _2/_3 suffixes
-
-    if target_path.exists():  # Check whether a file with this exact name already exists
-        try:  # Guard hashing the existing file
-            existing_hash = calculate_sha256_of_file(
-                target_path
-            )  # Hash the existing file on disk
-        except OSError as error:  # Handle read errors
-            logger.error(
-                "Could not hash existing file %s: %s", target_path, error
-            )  # Log the failure
-            statistics.failed += 1  # Count it as a failure
-            return  # Stop processing this PDF
-
-        if (
-            existing_hash == content_hash
-        ):  # Identical content already stored under this exact filename
-            logger.info(
-                "Skipping identical file already saved at %s", target_path
-            )  # Log the skip
-            known_hashes.add(content_hash)  # Record the hash
-            statistics.skipped_as_duplicate += 1  # Count it as skipped
-            return  # Do not rewrite the identical file
-
-        logger.info(
-            "Content changed for %s; replacing %s", pdf_url, target_path.name
-        )  # Log that the file is being updated
-
     try:  # Guard the file write
         saved_path = write_bytes_atomically(
             target_path, response_body
@@ -390,9 +283,6 @@ def process_single_pdf(  # Downloads, validates, deduplicates, and saves one PDF
         statistics.failed += 1  # Count it as a failure
         return  # Stop processing this PDF
 
-    known_hashes.add(
-        content_hash
-    )  # Remember the hash to prevent duplicates later in this run
     statistics.successfully_downloaded += 1  # Count the successful download
     logger.info(
         "Saved %s (%d bytes)", saved_path, len(response_body)
@@ -408,7 +298,7 @@ def log_final_summary(
         "=" * 50,  # Border under the title
         f"Total PDFs discovered:      {statistics.total_discovered}",  # Number of PDFs found
         f"Successfully downloaded:    {statistics.successfully_downloaded}",  # Number of PDFs saved
-        f"Skipped (duplicates):       {statistics.skipped_as_duplicate}",  # Number of PDFs skipped
+        f"Skipped (already exist):    {statistics.skipped_as_existing}",  # Number of PDFs skipped
         f"Failed:                     {statistics.failed}",  # Number of PDFs that failed
         "=" * 50,  # Bottom border line
     ]  # End of the summary lines
@@ -427,9 +317,6 @@ def run() -> int:  # Main workflow; returns the process exit code
     logger.info(
         "Download directory ready: %s", DOWNLOAD_DIRECTORY.resolve()
     )  # Log the folder's full path
-    known_hashes = collect_existing_pdf_hashes(
-        DOWNLOAD_DIRECTORY
-    )  # Hash every PDF that already exists
 
     try:  # Outer guard so the summary is always printed
         with sync_playwright() as playwright_instance:  # Start Playwright and stop it automatically afterwards
@@ -481,8 +368,7 @@ def run() -> int:  # Main workflow; returns the process exit code
                             browser_context.request,
                             pdf_url,
                             DOWNLOAD_DIRECTORY,
-                            known_hashes,
-                            statistics,  # Pass the request object, URL, folder, hashes, and counters
+                            statistics,  # Pass the request object, URL, folder, and counters
                         )  # End of the call
                     except (
                         Exception
