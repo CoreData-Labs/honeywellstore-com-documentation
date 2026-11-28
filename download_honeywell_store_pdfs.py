@@ -321,8 +321,8 @@ def run() -> int:  # Main workflow; returns the process exit code
     try:  # Outer guard so the summary is always printed
         with sync_playwright() as playwright_instance:  # Start Playwright and stop it automatically afterwards
             browser = playwright_instance.chromium.launch(
-                headless=True
-            )  # Launch a headless Chromium browser
+                headless=False
+            )  # Don't Launch a headless Chromium browser
             browser_context: BrowserContext = browser.new_context(
                 accept_downloads=True
             )  # Create an isolated browser session
